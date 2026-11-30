@@ -5,6 +5,7 @@
 
 Outputs in results/<run-name>/ (gitignored):
   adapter/        saved PEFT weights (load with scripts/evaluate.py --adapter-path)
+  epoch_<n>/      the same, after each epoch (only with --save-every-epoch)
   train_metrics.json   config + trainable params + wall-clock + peak memory + loss history
 """
 
@@ -58,6 +59,18 @@ def validation_loss(model, loader, device, dtype):
 	return sum(losses) / len(losses)
 
 
+def save_adapter(model, path, args, loc, backbone):
+	"""Save only the trainable weights, in the format scripts/evaluate.py --adapter-path loads."""
+	if args.method == "lora":
+		model.save_pretrained(path)
+	elif args.method == "adapter":
+		# Record placement so load_trainable rebuilds the same structure at eval time
+		save_trainable(model, path, "bottleneck", bottleneck=args.bottleneck_size,
+			target=loc.adapter_target, hidden=loc.adapter_hidden)
+	else:
+		save_trainable(model, path, "projector", target=backbone.projector_target)
+
+
 def main():
 	parser = argparse.ArgumentParser()
 	parser.add_argument("--dataset", default="birds")
@@ -89,6 +102,8 @@ def main():
 	parser.add_argument("--log-every", type=int, default=10, help="optimizer steps between loss log entries")
 	parser.add_argument("--grad-checkpointing", action=argparse.BooleanOptionalAction, default=True,
 		help="recompute activations in backward to save memory (needed for batch 4 on a 24GB GPU)")
+	parser.add_argument("--save-every-epoch", action=argparse.BooleanOptionalAction, default=False,
+		help="also save the adapter after each epoch, to results/<run-name>/epoch_<n>/")
 	parser.add_argument("--run-name", required=True)
 	args = parser.parse_args()
 
@@ -96,6 +111,7 @@ def main():
 	# Resolve backbone defaults here so train_metrics.json records the values actually used
 	if args.image_size is None:
 		args.image_size = backbone.image_size
+	loc = None  # placement; projector tuning uses backbone.projector_target instead
 	if args.method != "projector":
 		# Fail before the minutes-long model load if this cell of the grid isn't defined
 		loc = backbone.locations.get(args.location)
@@ -164,12 +180,16 @@ def main():
 	# Only fp16 needs loss scaling (its small range underflows gradients). Disabled otherwise.
 	scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda" and dtype == torch.float16))
 
+	out_dir = RESULTS_DIR / args.run_name
+	out_dir.mkdir(parents=True, exist_ok=True)
+
 	# Reset so peak memory covers training only, not model loading
 	if device == "cuda":
 		torch.cuda.reset_peak_memory_stats()
 	sync(device)
 	start = time.perf_counter()
 	val_seconds = 0.0
+	checkpoint_seconds = 0.0
 
 	loss_history, val_history = [], []
 	step = 0
@@ -206,22 +226,24 @@ def main():
 			val_seconds += time.perf_counter() - t0
 			val_history.append({"epoch": epoch + 1, "step": step, "val_loss": val_loss})
 			print(f"epoch {epoch + 1}: val loss {val_loss:.4f}")
+
+		if args.save_every_epoch:
+			t0 = time.perf_counter()
+			# Write to a temp folder, then rename: a folder named epoch_<n> is always complete,
+			# so something watching for checkpoints never loads a half-written one
+			final = out_dir / f"epoch_{epoch + 1}"
+			tmp = out_dir / f".epoch_{epoch + 1}.tmp"
+			save_adapter(model, tmp, args, loc, backbone)
+			tmp.rename(final)
+			checkpoint_seconds += time.perf_counter() - t0
+			print(f"epoch {epoch + 1}: saved {final}")
 	progress.close()
 
 	sync(device)
-	# Training time excludes validation so it's comparable across runs with different val sizes
-	seconds = time.perf_counter() - start - val_seconds
+	# Training time excludes validation and checkpoint saving, so it's comparable across runs
+	seconds = time.perf_counter() - start - val_seconds - checkpoint_seconds
 
-	out_dir = RESULTS_DIR / args.run_name
-	out_dir.mkdir(parents=True, exist_ok=True)
-	if args.method == "lora":
-		model.save_pretrained(out_dir / "adapter")
-	elif args.method == "adapter":
-		# Record placement so load_trainable rebuilds the same structure at eval time
-		save_trainable(model, out_dir / "adapter", "bottleneck", bottleneck=args.bottleneck_size,
-			target=loc.adapter_target, hidden=loc.adapter_hidden)
-	else:
-		save_trainable(model, out_dir / "adapter", "projector", target=backbone.projector_target)
+	save_adapter(model, out_dir / "adapter", args, loc, backbone)
 
 	metrics = {
 		"config": vars(args),
