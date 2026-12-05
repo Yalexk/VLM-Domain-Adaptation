@@ -1,4 +1,4 @@
-# Llava-domain-adaptation
+# VLM-domain-adaptation
 
 An introductory study of parameter-efficient fine-tuning (PEFT) for fine-grained visual classification with vision-language models. I compared LoRA and bottleneck adapters, measured both accuracy and compute cost, and asked *where* in the model adaptation helps most: the vision encoder, the vision-to-language projector, or the language model. The compute budget for this project was a $50 USD Google Cloud credits coupon, obtained through the KU Computer Science Faculty.
 
